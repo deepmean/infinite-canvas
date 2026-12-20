@@ -1,0 +1,83 @@
+name: Watch upstream continuously
+
+# GitHub 的 schedule 只是尽力而为，可能延迟或丢弃；该流程由 push 启动一次后自我接力，
+# 每分钟检查上游，发现变化就触发经过补丁校验与构建的 sync-upstream-render.yml。
+on:
+  workflow_dispatch:
+    inputs:
+      max_seconds:
+        description: Polling duration in seconds for this run
+        required: false
+        default: '19800'
+      relay:
+        description: Dispatch a new watcher before exiting
+        required: false
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/watch-upstream-render.yml'
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: canvas-upstream-watcher
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    if: github.repository == 'deepmean/infinite-canvas' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Poll upstream and dispatch sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO='deepmean/infinite-canvas'
+          SYNC='sync-upstream-render.yml'
+          duration='${{ inputs.max_seconds }}'
+          if [[ -z "$duration" ]]; then duration=19800; fi
+          [[ "$duration" =~ ^[0-9]+$ ]] || { echo 'Invalid max_seconds' >&2; exit 2; }
+          if (( duration > 20400 )); then duration=20400; fi
+          deadline=$((SECONDS + duration))
+          cooldown_until=0
+          while :; do
+            upstream=$(git ls-remote https://github.com/basketikun/infinite-canvas.git refs/heads/main | awk 'NR==1 {print $1}')
+            marker=$(gh api "repos/$REPO/contents/render-upstream-commit.txt?ref=render-release" --jq .content 2>/dev/null | tr -d '\n' | base64 -d 2>/dev/null | tr -d '\r\n' || true)
+            echo "$(date -u +%FT%TZ) upstream=${upstream:0:7} released=${marker:0:7}"
+            if [[ -n "$upstream" && "$upstream" != "$marker" && "$SECONDS" -ge "$cooldown_until" ]]; then
+              echo "Upstream changed; dispatching $SYNC"
+              if gh workflow run "$SYNC" --ref main -R "$REPO"; then
+                cooldown_until=$((SECONDS + 1800))
+              fi
+            fi
+            if (( SECONDS >= deadline )); then break; fi
+            sleep 60
+          done
+
+      - name: Relay continuous watcher
+        if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.relay) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh workflow run watch-upstream-render.yml --ref main -R deepmean/infinite-canvas; then
+              echo "Next watcher run dispatched"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo 'Failed to relay watcher' >&2
+          exit 1
